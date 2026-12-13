@@ -97,23 +97,14 @@ fn http() -> reqwest::blocking::Client {
 
 #[cfg(windows)]
 fn is_admin() -> bool {
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-    unsafe {
-        let mut token = 0isize;
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
-            return false;
-        }
-        let mut elevation: TOKEN_ELEVATION = std::mem::zeroed();
-        let mut size = 0u32;
-        let ok = GetTokenInformation(
-            token,
-            TokenElevation,
-            &mut elevation as *mut _ as *mut _,
-            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-            &mut size,
-        );
-        ok != 0 && elevation.TokenIsElevated != 0
+    // PowerShell orqali admin tekshirish — oddiy va ishonchli
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command",
+            "([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]'Administrator')"])
+        .output();
+    match output {
+        Ok(o) => String::from_utf8_lossy(&o.stdout).trim() == "True",
+        Err(_) => false,
     }
 }
 
@@ -1281,18 +1272,18 @@ mod win {
                 class.as_ptr(),
                 WS_OVERLAPPED,
                 0, 0, 0, 0,
-                0,
-                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
                 hinst,
                 std::ptr::null(),
             );
-            if hwnd == 0 {
+            if hwnd.is_null() {
                 return;
             }
             WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
             let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
