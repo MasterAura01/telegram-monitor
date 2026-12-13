@@ -132,9 +132,9 @@ fn load_config() {
 
     // 1) Shifrlangan config.dat ni o'qish
     if let Ok(data) = std::fs::read_to_string(&path) {
-        let json_str = if data.trim_start().starts_with('{') {
-            // Eski format (ochiq JSON) — shifrlashga o'tkazamiz
-            data
+        let is_plain = data.trim_start().starts_with('{');
+        let json_str = if is_plain {
+            data.clone()
         } else if let Some(decrypted) = decrypt_config(data.trim()) {
             decrypted
         } else {
@@ -166,9 +166,8 @@ fn load_config() {
         }
 
         // Agar eski ochiq format bo'lsa — shifrlashga o'tkazish
-        if data.trim_start().starts_with('{') {
+        if is_plain {
             save_config();
-            // Eski config.json ni o'chirish
             let old = config_path().with_file_name("config.json");
             let _ = std::fs::remove_file(old);
         }
