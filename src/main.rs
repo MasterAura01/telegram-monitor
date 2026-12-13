@@ -98,6 +98,7 @@ struct State {
     file_is_dir: Vec<bool>,
     waiting_rename: bool,
     waiting_setting: u8, // 0=yo'q, 1=bot_token, 2=chat_id, 3=group_id
+    waiting_update: bool,
     display_name: String,
 }
 
@@ -108,6 +109,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     file_is_dir: Vec::new(),
     waiting_rename: false,
     waiting_setting: 0,
+    waiting_update: false,
     display_name: String::new(),
 });
 
@@ -634,8 +636,9 @@ fn send_menu() {
         {"text": "\u{1f5d1} Uninstall", "callback_data": "un"}
     ]));
 
-    // 10-qator: Sozlamalar
+    // 10-qator: Yangilash + Sozlamalar
     rows.push(serde_json::json!([
+        {"text": "\u{1f504} Yangilash", "callback_data": "upd"},
         {"text": "\u{2699}\u{fe0f} Sozlamalar", "callback_data": "cfg"}
     ]));
 
@@ -1248,6 +1251,17 @@ fn handle_callback(cb_id: &str, data: &str) {
             send_msg("\u{270f}\u{fe0f} <b>Qayta nomlash</b>\n\nYangi nomni yozing:");
         }
 
+        // ===== YANGILASH (OTA UPDATE) =====
+        "upd" => {
+            answer_cb(cb_id, "");
+            if let Ok(mut st) = STATE.lock() { st.waiting_update = true; }
+            send_msg(
+                "\u{1f504} <b>Dasturni yangilash</b>\n\n\
+                 Yangi <code>.exe</code> faylni shu chatga yuboring.\n\
+                 Bekor qilish: /menu"
+            );
+        }
+
         // ===== UNINSTALL =====
         "un" => {
             answer_cb(cb_id, "Tasdiqlaysizmi?");
@@ -1491,11 +1505,117 @@ fn bot_loop() {
                     {
                         if let Ok(mut st) = STATE.lock() {
                             st.waiting_rename = false;
+                            st.waiting_update = false;
                         }
                         send_menu();
                     } else if !text.is_empty() && !text.starts_with('/') {
                         log_event(&format!("Terminal: {}", text));
                         handle_terminal(text);
+                    }
+
+                    // Document (fayl) kelganda — yangilash uchun
+                    let is_upd = STATE.lock().map(|s| s.waiting_update).unwrap_or(false);
+                    if is_upd {
+                        if let Some(doc) = msg.get("document") {
+                            let fname = doc["file_name"].as_str().unwrap_or("");
+                            if !fname.ends_with(".exe") {
+                                send_msg("\u{26a0}\u{fe0f} Faqat <code>.exe</code> fayl yuboring!");
+                                continue;
+                            }
+                            let file_id = doc["file_id"].as_str().unwrap_or("");
+                            if file_id.is_empty() { continue; }
+
+                            send_msg("\u{2b07}\u{fe0f} Fayl yuklanmoqda...");
+
+                            // Telegram dan fayl yo'lini olish
+                            let gf_url = format!(
+                                "https://api.telegram.org/bot{}/getFile?file_id={}",
+                                bot_token(), file_id
+                            );
+                            let gf_resp = match http().get(&gf_url).send() {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    send_msg("\u{274c} Fayl ma'lumotini olishda xato");
+                                    continue;
+                                }
+                            };
+                            let gf_json: serde_json::Value = match gf_resp.json() {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    send_msg("\u{274c} JSON xato");
+                                    continue;
+                                }
+                            };
+                            let file_path = match gf_json["result"]["file_path"].as_str() {
+                                Some(p) => p.to_string(),
+                                None => {
+                                    send_msg("\u{274c} file_path topilmadi");
+                                    continue;
+                                }
+                            };
+
+                            // Faylni yuklash
+                            let dl_url = format!(
+                                "https://api.telegram.org/file/bot{}/{}",
+                                bot_token(), file_path
+                            );
+                            let dl_bytes = match http().get(&dl_url).send() {
+                                Ok(r) => match r.bytes() {
+                                    Ok(b) => b.to_vec(),
+                                    Err(_) => {
+                                        send_msg("\u{274c} Fayl yuklashda xato");
+                                        continue;
+                                    }
+                                },
+                                Err(_) => {
+                                    send_msg("\u{274c} Yuklab bo'lmadi");
+                                    continue;
+                                }
+                            };
+
+                            if let Ok(mut st) = STATE.lock() { st.waiting_update = false; }
+
+                            // Yangi exe ni vaqtinchalik faylga saqlash
+                            let exe = std::env::current_exe().unwrap_or_default();
+                            let new_exe = exe.with_extension("new.exe");
+                            if std::fs::write(&new_exe, &dl_bytes).is_err() {
+                                send_msg("\u{274c} Faylni yozishda xato");
+                                continue;
+                            }
+
+                            send_msg(&format!(
+                                "\u{2705} Yangilanish yuklandi: <b>{}</b>\n\
+                                 \u{1f504} 3 soniyada qayta ishga tushadi...",
+                                html_escape(fname)
+                            ));
+                            log_event(&format!("OTA yangilash: {}", fname));
+
+                            // Bat skript: eski exe → .old, yangi → asli, ishga tushirish
+                            #[cfg(windows)]
+                            {
+                                let bat = exe.with_extension("update.bat");
+                                let script = format!(
+                                    "@echo off\r\n\
+                                     timeout /t 3 /nobreak >nul\r\n\
+                                     del \"{old}\" 2>nul\r\n\
+                                     move /Y \"{new}\" \"{old_name}\" >nul\r\n\
+                                     start \"\" \"{old_name}\"\r\n\
+                                     del \"%~f0\"\r\n",
+                                    old = exe.display(),
+                                    new = new_exe.display(),
+                                    old_name = exe.display(),
+                                );
+                                let _ = std::fs::write(&bat, &script);
+                                use std::os::windows::process::CommandExt;
+                                let _ = std::process::Command::new("cmd")
+                                    .args(["/C", &bat.to_string_lossy()])
+                                    .creation_flags(0x08000000)
+                                    .spawn();
+                            }
+
+                            thread::sleep(Duration::from_secs(1));
+                            std::process::exit(0);
+                        }
                     }
                 }
             }
