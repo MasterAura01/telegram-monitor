@@ -316,8 +316,8 @@ fn handle_files(path: &str) {
     let mut kb_rows: Vec<serde_json::Value> = Vec::new();
     let mut row = Vec::new();
     for (i, name) in dirs.iter().enumerate() {
-        let short = if name.len() > 18 {
-            format!("{}…", &name[..17])
+        let short = if name.chars().count() > 18 {
+            format!("{}…", name.chars().take(17).collect::<String>())
         } else {
             name.clone()
         };
@@ -406,18 +406,161 @@ fn handle_terminal(_cmd: &str) {
     send_msg("💻 Terminal faqat Windowsda ishlaydi");
 }
 
-// ==================== REMOTE DESKTOP ====================
+// ==================== REMOTE DESKTOP (RUSTDESK) ====================
 
-fn send_rdp_screenshot() {
+#[cfg(windows)]
+fn find_rustdesk() -> Option<String> {
+    let candidates = [
+        format!(
+            "{}\\RustDesk\\rustdesk.exe",
+            std::env::var("ProgramFiles").unwrap_or_default()
+        ),
+        format!(
+            "{}\\RustDesk\\rustdesk.exe",
+            std::env::var("ProgramFiles(x86)").unwrap_or_default()
+        ),
+        format!(
+            "{}\\RustDesk\\rustdesk.exe",
+            std::env::var("LOCALAPPDATA").unwrap_or_default()
+        ),
+    ];
+    candidates
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+}
+
+#[cfg(windows)]
+fn install_rustdesk() -> bool {
+    send_msg("⬇️ RustDesk <b>winget</b> orqali o'rnatilmoqda...");
+    let status = std::process::Command::new("winget")
+        .args([
+            "install",
+            "RustDesk.RustDesk",
+            "--silent",
+            "--accept-package-agreements",
+            "--accept-source-agreements",
+        ])
+        .status();
+    match status {
+        Ok(s) if s.success() => true,
+        _ => {
+            // winget ishlamasa, PowerShell bilan yuklab olish
+            send_msg("⬇️ Bevosita yuklab olinmoqda...");
+            let download_dir = format!(
+                "{}\\RustDesk",
+                std::env::var("ProgramFiles").unwrap_or("C:\\Program Files".into())
+            );
+            let _ = std::fs::create_dir_all(&download_dir);
+            let exe = format!("{}\\rustdesk.exe", download_dir);
+            let ps = format!(
+                "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+                 $url = (Invoke-RestMethod 'https://api.github.com/repos/rustdesk/rustdesk/releases/latest').assets | \
+                 Where-Object {{ $_.name -match 'x86_64.*\\.exe$' -and $_.name -notmatch 'portable' }} | \
+                 Select-Object -First 1 -ExpandProperty browser_download_url; \
+                 Invoke-WebRequest -Uri $url -OutFile '{}'",
+                exe.replace('\'', "''")
+            );
+            let r = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", &ps])
+                .status();
+            matches!(r, Ok(s) if s.success()) && std::path::Path::new(&exe).exists()
+        }
+    }
+}
+
+#[cfg(windows)]
+fn get_rustdesk_id(exe_path: &str) -> Option<String> {
+    // CLI orqali
+    let output = std::process::Command::new(exe_path)
+        .arg("--get-id")
+        .output()
+        .ok()?;
+    let id = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if !id.is_empty() {
+        return Some(id);
+    }
+    // Config fayldan o'qish
+    read_rustdesk_config("id")
+}
+
+#[cfg(windows)]
+fn get_rustdesk_password() -> Option<String> {
+    read_rustdesk_config("password")
+}
+
+#[cfg(windows)]
+fn read_rustdesk_config(key: &str) -> Option<String> {
+    let appdata = std::env::var("APPDATA").ok()?;
+    let files = [
+        format!("{}\\RustDesk\\config\\RustDesk2.toml", appdata),
+        format!("{}\\RustDesk\\config\\RustDesk.toml", appdata),
+    ];
+    for path in &files {
+        if let Ok(content) = std::fs::read_to_string(path) {
+            for line in content.lines() {
+                let line = line.trim();
+                if line.starts_with(key) {
+                    if let Some(val) = line.split('=').nth(1) {
+                        let val = val.trim().trim_matches('\'').trim_matches('"');
+                        if !val.is_empty() {
+                            return Some(val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn handle_rustdesk() {
+    send_msg("💻 <b>RustDesk</b> tekshirilmoqda...");
+
+    let exe_path = match find_rustdesk() {
+        Some(p) => p,
+        None => {
+            if !install_rustdesk() {
+                send_msg("❌ RustDesk o'rnatib bo'lmadi.\n\nQo'lda o'rnating: https://rustdesk.com/");
+                return;
+            }
+            match find_rustdesk() {
+                Some(p) => p,
+                None => {
+                    send_msg("❌ RustDesk topilmadi");
+                    return;
+                }
+            }
+        }
+    };
+
+    // RustDesk ni ishga tushirish
+    let _ = std::process::Command::new(&exe_path).spawn();
+    thread::sleep(Duration::from_secs(4));
+
+    // ID va parolni olish
+    let id = get_rustdesk_id(&exe_path).unwrap_or_else(|| "topilmadi".into());
+    let pass = get_rustdesk_password().unwrap_or_else(|| "topilmadi".into());
+
     let kb = serde_json::json!({"inline_keyboard": [
         [{"text": "🔄 Yangilash", "callback_data": "rr"}],
         [{"text": "⬅️ Menyuga", "callback_data": "fm"}]
     ]});
-    if let Some(img) = screenshot() {
-        send_photo_with_kb("💻 Remote Desktop", img, &kb);
-    } else {
-        send_msg_with_kb("❌ Skrinshot olib bo'lmadi", &kb);
-    }
+
+    let text = format!(
+        "💻 <b>RustDesk Remote Desktop</b>\n\n\
+         🆔 ID: <code>{id}</code>\n\
+         🔑 Parol: <code>{pass}</code>\n\n\
+         📱 RustDesk ni telefoningizga o'rnating va\n\
+         shu ID va parol bilan ulaning.\n\n\
+         📥 https://rustdesk.com/"
+    );
+    send_msg_with_kb(&text, &kb);
+}
+
+#[cfg(not(windows))]
+fn handle_rustdesk() {
+    send_msg("💻 RustDesk faqat Windowsda ishlaydi");
 }
 
 // ==================== CALLBACK HANDLERLARI ====================
@@ -534,15 +677,15 @@ fn handle_callback(cb_id: &str, data: &str) {
             );
         }
 
-        // ===== REMOTE DESKTOP =====
+        // ===== REMOTE DESKTOP (RUSTDESK) =====
         "rd" => {
-            answer_cb(cb_id, "💻 Remote Desktop");
-            log_event("💻 Remote Desktop ochildi");
-            send_rdp_screenshot();
+            answer_cb(cb_id, "💻 RustDesk yuklanmoqda...");
+            log_event("💻 RustDesk so'raldi");
+            handle_rustdesk();
         }
         "rr" => {
             answer_cb(cb_id, "🔄 Yangilanmoqda...");
-            send_rdp_screenshot();
+            handle_rustdesk();
         }
 
         // ===== QULFLASH =====
@@ -781,7 +924,7 @@ mod win {
                 hinst,
                 std::ptr::null(),
             );
-            if hwnd.is_null() {
+            if hwnd == 0 {
                 return;
             }
             WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
