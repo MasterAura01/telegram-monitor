@@ -91,6 +91,23 @@ fn save_config() {
 }
 // ========================
 
+// Javob yuborilishi kerak bo'lgan chat (guruh yoki shaxsiy)
+static REPLY_TO: Mutex<String> = Mutex::new(String::new());
+
+fn reply_chat() -> String {
+    let r = REPLY_TO.lock().unwrap().clone();
+    if r.is_empty() { chat_id() } else { r }
+}
+
+fn set_reply_to(chat: &str) {
+    if let Ok(mut r) = REPLY_TO.lock() { *r = chat.to_string(); }
+}
+
+/// Foydalanuvchi admin ekanini tekshirish (from.id bo'yicha)
+fn is_authorized(user_id: &str) -> bool {
+    all_chat_ids().contains(&user_id.to_string())
+}
+
 // Dastur holati
 struct State {
     file_path: String,
@@ -441,7 +458,7 @@ fn send_voice(audio: Vec<u8>, caption: &str) {
         .mime_str("audio/wav")
         .unwrap();
     let form = reqwest::blocking::multipart::Form::new()
-        .text("chat_id", chat_id())
+        .text("chat_id", reply_chat())
         .text("caption", caption.to_string())
         .part("audio", part);
     let _ = http().post(api("sendAudio")).multipart(form).send();
@@ -515,7 +532,7 @@ fn api_send(build: impl Fn(&str) -> Result<reqwest::blocking::Response, reqwest:
 }
 
 fn send_msg(text: &str) {
-    let cid = chat_id();
+    let cid = reply_chat();
     api_send(|_| {
         http()
             .post(api("sendMessage"))
@@ -525,7 +542,7 @@ fn send_msg(text: &str) {
 }
 
 fn send_msg_with_kb(text: &str, kb: &serde_json::Value) {
-    let cid = chat_id();
+    let cid = reply_chat();
     let kb_str = kb.to_string();
     api_send(|_| {
         http()
@@ -546,7 +563,7 @@ fn send_photo_msg(caption: &str, photo: Vec<u8>) {
         .mime_str("image/png")
         .unwrap();
     let form = reqwest::blocking::multipart::Form::new()
-        .text("chat_id", chat_id())
+        .text("chat_id", reply_chat())
         .text("caption", caption.to_string())
         .part("photo", part);
     let _ = http().post(api("sendPhoto")).multipart(form).send();
@@ -558,7 +575,7 @@ fn send_photo_with_kb(caption: &str, photo: Vec<u8>, kb: &serde_json::Value) {
         .mime_str("image/png")
         .unwrap();
     let form = reqwest::blocking::multipart::Form::new()
-        .text("chat_id", chat_id())
+        .text("chat_id", reply_chat())
         .text("caption", caption.to_string())
         .text("reply_markup", kb.to_string())
         .part("photo", part);
@@ -708,6 +725,14 @@ fn send_notify(event: &str) {
     let photo = screenshot();
     log_event(event);
 
+    // Tezkor boshqaruv tugmalari
+    let kb = serde_json::json!({"inline_keyboard": [
+        [{"text": "\u{1f4f8} Screenshot", "callback_data": "ss"},
+         {"text": "\u{1f4c2} Fayllar", "callback_data": "fl"}],
+        [{"text": "\u{2699}\u{fe0f} Menyu", "callback_data": "fm"}]
+    ]});
+    let kb_str = kb.to_string();
+
     // Barcha adminlar va guruhlarga yuborish
     let targets: Vec<String> = {
         let mut t = all_chat_ids();
@@ -715,11 +740,46 @@ fn send_notify(event: &str) {
         t
     };
 
+    let total_tokens = CONFIG.lock().map(|c| c.bot_tokens.len()).unwrap_or(1).max(1);
+
     for target in &targets {
         for _ in 0..30 {
-            if send_to_chat(target, &text, &photo) {
-                break;
+            // Inline keyboard bilan yuborish
+            let mut sent = false;
+            for _ in 0..total_tokens {
+                let ok = match &photo {
+                    Some(bytes) => {
+                        let part = reqwest::blocking::multipart::Part::bytes(bytes.clone())
+                            .file_name("screen.png")
+                            .mime_str("image/png")
+                            .unwrap();
+                        let form = reqwest::blocking::multipart::Form::new()
+                            .text("chat_id", target.clone())
+                            .text("caption", text.clone())
+                            .text("reply_markup", kb_str.clone())
+                            .part("photo", part);
+                        http().post(api("sendPhoto")).multipart(form).send()
+                    }
+                    None => http()
+                        .post(api("sendMessage"))
+                        .form(&[
+                            ("chat_id", target.as_str()),
+                            ("text", text.as_str()),
+                            ("parse_mode", "HTML"),
+                            ("reply_markup", kb_str.as_str()),
+                        ])
+                        .send(),
+                };
+                match ok {
+                    Ok(r) if r.status().as_u16() == 429 => {
+                        rotate_token();
+                        thread::sleep(Duration::from_millis(500));
+                    }
+                    Ok(r) if r.status().is_success() => { sent = true; break; }
+                    _ => break,
+                }
             }
+            if sent { break; }
             thread::sleep(Duration::from_secs(10));
         }
     }
@@ -1424,18 +1484,32 @@ fn bot_loop() {
                 if let Some(cb) = upd.get("callback_query") {
                     let cb_id = cb["id"].as_str().unwrap_or("");
                     let data = cb["data"].as_str().unwrap_or("");
-                    let sender = cb["message"]["chat"]["id"].to_string();
-                    // Barcha adminlardan callback qabul qilish
-                    if all_chat_ids().contains(&sender) {
+                    let chat = cb["message"]["chat"]["id"].to_string();
+                    let from = cb["from"]["id"].to_string();
+                    // Admin tekshirish (from.id) + chat: shaxsiy yoki guruh
+                    let allowed_chats = {
+                        let mut c = all_chat_ids();
+                        c.extend(all_group_ids());
+                        c
+                    };
+                    if is_authorized(&from) && allowed_chats.contains(&chat) {
+                        set_reply_to(&chat);
                         handle_callback(cb_id, data);
                     }
                 }
 
                 if let Some(msg) = upd.get("message") {
-                    let sender = msg["chat"]["id"].to_string();
-                    if !all_chat_ids().contains(&sender) {
+                    let chat = msg["chat"]["id"].to_string();
+                    let from = msg["from"]["id"].to_string();
+                    let allowed_chats = {
+                        let mut c = all_chat_ids();
+                        c.extend(all_group_ids());
+                        c
+                    };
+                    if !is_authorized(&from) || !allowed_chats.contains(&chat) {
                         continue;
                     }
+                    set_reply_to(&chat);
                     let text = msg["text"].as_str().unwrap_or("");
 
                     // Sozlamalar kutilmoqda — ro'yxatga qo'shish
