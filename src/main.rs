@@ -148,6 +148,9 @@ static HAS_MIC: AtomicBool = AtomicBool::new(false);
 // Mikrofon davomiy yozish holati
 static MIC_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 
+// Oxirgi menyu xabarining message_id si (eski tugmalar ishlamasin)
+static LAST_MENU_MSG: Mutex<i64> = Mutex::new(0);
+
 fn pc_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Noma'lum".into())
 }
@@ -555,8 +558,9 @@ fn send_msg(text: &str) {
 fn send_msg_with_kb(text: &str, kb: &serde_json::Value) {
     let cid = reply_chat();
     let kb_str = kb.to_string();
-    api_send(|_| {
-        http()
+    let total = CONFIG.lock().map(|c| c.bot_tokens.len()).unwrap_or(1).max(1);
+    for _ in 0..total {
+        match http()
             .post(api("sendMessage"))
             .form(&[
                 ("chat_id", cid.as_str()),
@@ -565,7 +569,24 @@ fn send_msg_with_kb(text: &str, kb: &serde_json::Value) {
                 ("reply_markup", kb_str.as_str()),
             ])
             .send()
-    });
+        {
+            Ok(r) if r.status().as_u16() == 429 => {
+                rotate_token();
+                thread::sleep(Duration::from_millis(500));
+                continue;
+            }
+            Ok(r) if r.status().is_success() => {
+                // message_id ni saqlash — keyingi menyu shu bo'ladi
+                if let Ok(body) = r.json::<serde_json::Value>() {
+                    if let Some(mid) = body["result"]["message_id"].as_i64() {
+                        if let Ok(mut lm) = LAST_MENU_MSG.lock() { *lm = mid; }
+                    }
+                }
+                return;
+            }
+            _ => return,
+        }
+    }
 }
 
 fn send_photo_msg(caption: &str, photo: Vec<u8>) {
@@ -1483,7 +1504,9 @@ fn bot_loop() {
                 }
             },
             Err(_) => {
-                thread::sleep(Duration::from_secs(5));
+                // Internet yo'q — 30s kutib qayta urinish
+                log_event("Internet uzildi, kutilmoqda...");
+                thread::sleep(Duration::from_secs(30));
                 continue;
             }
         };
@@ -1496,7 +1519,16 @@ fn bot_loop() {
                     let cb_id = cb["id"].as_str().unwrap_or("");
                     let data = cb["data"].as_str().unwrap_or("");
                     let chat = cb["message"]["chat"]["id"].to_string();
+                    let msg_id = cb["message"]["message_id"].as_i64().unwrap_or(0);
                     let from = cb["from"]["id"].to_string();
+
+                    // Eski menyu tugmalarini bloklash
+                    let last = LAST_MENU_MSG.lock().map(|m| *m).unwrap_or(0);
+                    if last > 0 && msg_id > 0 && msg_id < last {
+                        answer_cb(cb_id, "\u{26a0}\u{fe0f} Eskirgan tugma! /menu bosing");
+                        continue;
+                    }
+
                     // Admin tekshirish (from.id) + chat: shaxsiy yoki guruh
                     let allowed_chats = {
                         let mut c = all_chat_ids();
@@ -1723,6 +1755,9 @@ mod win {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    const WM_POWERBROADCAST: u32 = 0x0218;
+    const PBT_APMRESUMESUSPEND: u32 = 0x0007;
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -1731,6 +1766,11 @@ mod win {
     ) -> LRESULT {
         if msg == WM_WTSSESSION_CHANGE && wp as u32 == WTS_SESSION_UNLOCK {
             super::send_notify_async("\u{1f513} Kompyuter qulfdan ochildi");
+            return 0;
+        }
+        // Uyqudan turganda xabar
+        if msg == WM_POWERBROADCAST && wp as u32 == PBT_APMRESUMESUSPEND {
+            super::send_notify_async("\u{1f4a4} Kompyuter uyqudan turdi");
             return 0;
         }
         DefWindowProcW(hwnd, msg, wp, lp)
