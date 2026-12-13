@@ -20,6 +20,8 @@ windows-sys = { version = "0.59", features = [
 xcap = "0.10.0"
 nokhwa = { version = "0.10", features = ["input-msmf"] }
 cpal = "0.15"
+
+[build-dependencies]
 winres = "0.1"
 
 [profile.release]
