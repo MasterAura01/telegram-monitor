@@ -1,3 +1,4 @@
+#![windows_subsystem = "windows"]
 // Kompyuter yonganda va qulfdan ochilganda Telegramga xabar + skrinshot yuboradi.
 // Telegram bot orqali kompyuterni masofadan boshqarish mumkin.
 // Windows xizmat (Service) sifatida ishlaydi.
@@ -209,18 +210,15 @@ fn detect_hardware() {
 
 #[cfg(windows)]
 fn screenshot() -> Option<Vec<u8>> {
-    use xcap::image::{codecs::jpeg::JpegEncoder, DynamicImage};
     let monitors = xcap::Monitor::all().ok()?;
     let mon = monitors
         .iter()
         .find(|m| m.is_primary().unwrap_or(false))
         .or(monitors.first())?;
-    let img = DynamicImage::ImageRgba8(mon.capture_image().ok()?).to_rgb8();
-    let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, 80)
-        .encode_image(&img)
-        .ok()?;
-    Some(buf)
+    let img = mon.capture_image().ok()?;
+    let mut buf = std::io::Cursor::new(Vec::new());
+    img.write_to(&mut buf, xcap::image::ImageFormat::Png).ok()?;
+    Some(buf.into_inner())
 }
 
 #[cfg(not(windows))]
@@ -235,7 +233,6 @@ fn webcam_capture() -> Option<Vec<u8>> {
     use nokhwa::pixel_format::RgbFormat;
     use nokhwa::utils::{CameraIndex, RequestedFormat, RequestedFormatType};
     use nokhwa::Camera;
-    use xcap::image::{codecs::jpeg::JpegEncoder, RgbImage};
 
     let index = CameraIndex::Index(0);
     let req = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
@@ -248,12 +245,11 @@ fn webcam_capture() -> Option<Vec<u8>> {
     let raw = decoded.into_raw();
     let _ = cam.stop_stream();
 
-    let img = RgbImage::from_raw(res.width_x, res.height_y, raw)?;
-    let mut buf = Vec::new();
-    JpegEncoder::new_with_quality(&mut buf, 80)
-        .encode_image(&img)
-        .ok()?;
-    Some(buf)
+    let img = xcap::image::RgbImage::from_raw(res.width_x, res.height_y, raw)?;
+    let dyn_img = xcap::image::DynamicImage::ImageRgb8(img);
+    let mut buf = std::io::Cursor::new(Vec::new());
+    dyn_img.write_to(&mut buf, xcap::image::ImageFormat::Png).ok()?;
+    Some(buf.into_inner())
 }
 
 #[cfg(not(windows))]
@@ -435,8 +431,8 @@ fn send_msg_with_kb(text: &str, kb: &serde_json::Value) {
 
 fn send_photo_msg(caption: &str, photo: Vec<u8>) {
     let part = reqwest::blocking::multipart::Part::bytes(photo)
-        .file_name("photo.jpg")
-        .mime_str("image/jpeg")
+        .file_name("photo.png")
+        .mime_str("image/png")
         .unwrap();
     let form = reqwest::blocking::multipart::Form::new()
         .text("chat_id", CHAT_ID.to_string())
@@ -447,8 +443,8 @@ fn send_photo_msg(caption: &str, photo: Vec<u8>) {
 
 fn send_photo_with_kb(caption: &str, photo: Vec<u8>, kb: &serde_json::Value) {
     let part = reqwest::blocking::multipart::Part::bytes(photo)
-        .file_name("photo.jpg")
-        .mime_str("image/jpeg")
+        .file_name("photo.png")
+        .mime_str("image/png")
         .unwrap();
     let form = reqwest::blocking::multipart::Form::new()
         .text("chat_id", CHAT_ID.to_string())
@@ -564,8 +560,8 @@ fn send_notify(event: &str) {
         let ok = match &photo {
             Some(bytes) => {
                 let part = reqwest::blocking::multipart::Part::bytes(bytes.clone())
-                    .file_name("screen.jpg")
-                    .mime_str("image/jpeg")
+                    .file_name("screen.png")
+                    .mime_str("image/png")
                     .unwrap();
                 let form = reqwest::blocking::multipart::Form::new()
                     .text("chat_id", CHAT_ID.to_string())
