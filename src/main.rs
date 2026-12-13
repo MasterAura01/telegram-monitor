@@ -51,19 +51,102 @@ fn config_path() -> std::path::PathBuf {
         .unwrap_or_default()
         .parent()
         .unwrap_or(std::path::Path::new("."))
-        .join("config.json")
+        .join("config.dat")
+}
+
+// ===== SHIFRLASH (XOR + Base64) =====
+fn crypto_key() -> Vec<u8> {
+    // Kalit = kompyuter nomi + "unlock-notify-secret"
+    let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "PC".into());
+    let raw = format!("{}::unlock-notify-secret::2024", pc);
+    // SHA-256 ga o'xshash hash (oddiy)
+    let mut key = vec![0u8; 32];
+    for (i, b) in raw.bytes().enumerate() {
+        key[i % 32] ^= b;
+        key[(i + 7) % 32] = key[(i + 7) % 32].wrapping_add(b);
+    }
+    key
+}
+
+fn xor_encrypt(data: &[u8], key: &[u8]) -> Vec<u8> {
+    data.iter().enumerate().map(|(i, b)| b ^ key[i % key.len()]).collect()
+}
+
+fn to_base64(data: &[u8]) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 { out.push(CHARS[((triple >> 6) & 0x3F) as usize] as char); } else { out.push('='); }
+        if chunk.len() > 2 { out.push(CHARS[(triple & 0x3F) as usize] as char); } else { out.push('='); }
+    }
+    out
+}
+
+fn from_base64(s: &str) -> Vec<u8> {
+    fn val(c: u8) -> u8 {
+        match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62, b'/' => 63,
+            _ => 0,
+        }
+    }
+    let bytes: Vec<u8> = s.bytes().filter(|&b| b != b'=' && b != b'\n' && b != b'\r').collect();
+    let mut out = Vec::new();
+    for chunk in bytes.chunks(4) {
+        if chunk.len() < 2 { break; }
+        let b0 = val(chunk[0]) as u32;
+        let b1 = val(chunk[1]) as u32;
+        let b2 = if chunk.len() > 2 { val(chunk[2]) as u32 } else { 0 };
+        let b3 = if chunk.len() > 3 { val(chunk[3]) as u32 } else { 0 };
+        let triple = (b0 << 18) | (b1 << 12) | (b2 << 6) | b3;
+        out.push((triple >> 16) as u8);
+        if chunk.len() > 2 { out.push((triple >> 8) as u8); }
+        if chunk.len() > 3 { out.push(triple as u8); }
+    }
+    out
+}
+
+fn encrypt_config(json_str: &str) -> String {
+    let key = crypto_key();
+    let encrypted = xor_encrypt(json_str.as_bytes(), &key);
+    to_base64(&encrypted)
+}
+
+fn decrypt_config(encoded: &str) -> Option<String> {
+    let key = crypto_key();
+    let encrypted = from_base64(encoded);
+    let decrypted = xor_encrypt(&encrypted, &key);
+    String::from_utf8(decrypted).ok()
 }
 
 fn load_config() {
     let path = config_path();
+
+    // 1) Shifrlangan config.dat ni o'qish
     if let Ok(data) = std::fs::read_to_string(&path) {
-        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) {
+        let json_str = if data.trim_start().starts_with('{') {
+            // Eski format (ochiq JSON) — shifrlashga o'tkazamiz
+            data
+        } else if let Some(decrypted) = decrypt_config(data.trim()) {
+            decrypted
+        } else {
+            return;
+        };
+
+        if let Ok(json) = serde_json::from_str::<serde_json::Value>(&json_str) {
             if let Ok(mut cfg) = CONFIG.lock() {
-                // Ko'plab tokenlar
                 if let Some(arr) = json["bot_tokens"].as_array() {
                     cfg.bot_tokens = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
                 } else if let Some(s) = json["bot_token"].as_str() {
-                    cfg.bot_tokens = vec![s.to_string()]; // eski format mos
+                    cfg.bot_tokens = vec![s.to_string()];
                 }
                 if let Some(arr) = json["chat_ids"].as_array() {
                     cfg.chat_ids = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
@@ -81,7 +164,47 @@ fn load_config() {
                 cfg.current_token = 0;
             }
         }
+
+        // Agar eski ochiq format bo'lsa — shifrlashga o'tkazish
+        if data.trim_start().starts_with('{') {
+            save_config();
+            // Eski config.json ni o'chirish
+            let old = config_path().with_file_name("config.json");
+            let _ = std::fs::remove_file(old);
+        }
+    } else {
+        // Eski config.json formatini tekshirish (migratsiya)
+        let old = config_path().with_file_name("config.json");
+        if let Ok(data) = std::fs::read_to_string(&old) {
+            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&data) {
+                if let Ok(mut cfg) = CONFIG.lock() {
+                    if let Some(arr) = json["bot_tokens"].as_array() {
+                        cfg.bot_tokens = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                    } else if let Some(s) = json["bot_token"].as_str() {
+                        cfg.bot_tokens = vec![s.to_string()];
+                    }
+                    if let Some(arr) = json["chat_ids"].as_array() {
+                        cfg.chat_ids = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                    } else if let Some(s) = json["chat_id"].as_str() {
+                        cfg.chat_ids = vec![s.to_string()];
+                    }
+                    if let Some(arr) = json["group_ids"].as_array() {
+                        cfg.group_ids = arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                    } else if let Some(s) = json["group_id"].as_str() {
+                        cfg.group_ids = if s.is_empty() { Vec::new() } else { vec![s.to_string()] };
+                    }
+                    if let Some(s) = json["device_name"].as_str() {
+                        cfg.device_name = s.to_string();
+                    }
+                    cfg.current_token = 0;
+                }
+            }
+            // Shifrlangan formatga o'tkazish
+            save_config();
+            let _ = std::fs::remove_file(old);
+        }
     }
+
     // config dan nomlangan bo'lsa State ga yuklash
     let name = CONFIG.lock().map(|c| c.device_name.clone()).unwrap_or_default();
     if !name.is_empty() {
@@ -97,7 +220,9 @@ fn save_config() {
             "group_ids": cfg.group_ids,
             "device_name": cfg.device_name,
         });
-        let _ = std::fs::write(config_path(), serde_json::to_string_pretty(&json).unwrap());
+        let json_str = serde_json::to_string_pretty(&json).unwrap();
+        let encrypted = encrypt_config(&json_str);
+        let _ = std::fs::write(config_path(), encrypted);
     }
 }
 // ========================
