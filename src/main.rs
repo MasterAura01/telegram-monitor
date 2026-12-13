@@ -11,7 +11,8 @@ struct Config {
     bot_tokens: Vec<String>,
     chat_ids: Vec<String>,
     group_ids: Vec<String>,
-    current_token: usize, // hozirgi faol token indeksi
+    current_token: usize,
+    device_name: String, // kompyuter nomi (doimiy saqlanadi)
 }
 
 static CONFIG: Mutex<Config> = Mutex::new(Config {
@@ -19,6 +20,7 @@ static CONFIG: Mutex<Config> = Mutex::new(Config {
     chat_ids: Vec::new(),
     group_ids: Vec::new(),
     current_token: 0,
+    device_name: String::new(),
 });
 
 /// Joriy faol bot token (rotatsiya bilan)
@@ -73,9 +75,17 @@ fn load_config() {
                 } else if let Some(s) = json["group_id"].as_str() {
                     cfg.group_ids = if s.is_empty() { Vec::new() } else { vec![s.to_string()] };
                 }
+                if let Some(s) = json["device_name"].as_str() {
+                    cfg.device_name = s.to_string();
+                }
                 cfg.current_token = 0;
             }
         }
+    }
+    // config dan nomlangan bo'lsa State ga yuklash
+    let name = CONFIG.lock().map(|c| c.device_name.clone()).unwrap_or_default();
+    if !name.is_empty() {
+        if let Ok(mut st) = STATE.lock() { st.display_name = name; }
     }
 }
 
@@ -85,6 +95,7 @@ fn save_config() {
             "bot_tokens": cfg.bot_tokens,
             "chat_ids": cfg.chat_ids,
             "group_ids": cfg.group_ids,
+            "device_name": cfg.device_name,
         });
         let _ = std::fs::write(config_path(), serde_json::to_string_pretty(&json).unwrap());
     }
@@ -1564,6 +1575,10 @@ fn bot_loop() {
                             st.display_name = text.to_string();
                             st.waiting_rename = false;
                         }
+                        if let Ok(mut cfg) = CONFIG.lock() {
+                            cfg.device_name = text.to_string();
+                        }
+                        save_config();
                         log_event(&format!("Nom o'zgardi: {}", text));
                         send_msg(&format!(
                             "\u{2705} Nom o'zgardi: <b>{}</b>",
