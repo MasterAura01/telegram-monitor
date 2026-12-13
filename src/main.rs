@@ -1281,8 +1281,8 @@ mod win {
                 class.as_ptr(),
                 WS_OVERLAPPED,
                 0, 0, 0, 0,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
+                0,
+                0,
                 hinst,
                 std::ptr::null(),
             );
@@ -1292,7 +1292,7 @@ mod win {
             WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
 
             let mut msg: MSG = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            while GetMessageW(&mut msg, 0, 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
