@@ -1002,11 +1002,15 @@ fn send_notify(event: &str) {
     ]});
     let kb_str = kb.to_string();
 
-    // Barcha adminlar va guruhlarga yuborish
+    // Faqat guruhlarga yuborish (shaxsiy chatga emas)
     let targets: Vec<String> = {
-        let mut t = all_chat_ids();
-        t.extend(all_group_ids());
-        t
+        let g = all_group_ids();
+        if g.is_empty() {
+            // Guruh yo'q bo'lsa, fallback sifatida adminlarga yuborish
+            all_chat_ids()
+        } else {
+            g
+        }
     };
 
     let total_tokens = CONFIG.lock().map(|c| c.bot_tokens.len()).unwrap_or(1).max(1);
