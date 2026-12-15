@@ -17,6 +17,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
 ] }
 xcap = "0.10.0"
 nokhwa = { version = "0.10", features = ["input-msmf"] }
