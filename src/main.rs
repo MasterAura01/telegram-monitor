@@ -275,6 +275,67 @@ static MIC_LOOP_RUNNING: AtomicBool = AtomicBool::new(false);
 // Oxirgi menyu xabarining message_id si (eski tugmalar ishlamasin)
 static LAST_MENU_MSG: Mutex<i64> = Mutex::new(0);
 
+// Bot o'zining ID va username (getMe dan olinadi)
+static BOT_ID: Mutex<i64> = Mutex::new(0);
+static BOT_UNAME: Mutex<String> = Mutex::new(String::new());
+
+fn bot_id() -> i64 {
+    *BOT_ID.lock().unwrap()
+}
+
+fn bot_uname() -> String {
+    BOT_UNAME.lock().unwrap().clone()
+}
+
+/// Bot ma'lumotlarini olish (getMe) — 3 marta urinadi
+fn fetch_bot_info() {
+    for attempt in 1..=3 {
+        if let Ok(resp) = http().get(api("getMe")).send() {
+            if let Ok(json) = resp.json::<serde_json::Value>() {
+                if json["ok"].as_bool() == Some(true) {
+                    if let Some(id) = json["result"]["id"].as_i64() {
+                        *BOT_ID.lock().unwrap() = id;
+                    }
+                    if let Some(u) = json["result"]["username"].as_str() {
+                        *BOT_UNAME.lock().unwrap() = u.to_lowercase();
+                    }
+                    log_event(&format!("getMe OK (urinish {})", attempt));
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    log_event("OGOHLANTIRISH: getMe 3 urinishda ham ishlamadi!");
+}
+
+/// Chat guruh ekanini tekshirish (manfiy ID = guruh)
+fn is_group_chat(chat_id: &str) -> bool {
+    chat_id.starts_with('-')
+}
+
+/// Guruhda buyruq shu botga tegishli ekanini tekshirish
+/// "/menu" -> true (hammaga), "/menu@ourbot" -> true, "/menu@otherbot" -> false
+fn is_command_for_me(text: &str, _chat_id: &str) -> bool {
+    if let Some(at_pos) = text.find('@') {
+        // @boshqa_bot bo'lsa — e'tiborsiz
+        let username = text[at_pos + 1..].split_whitespace().next().unwrap_or("");
+        username.to_lowercase() == bot_uname()
+    } else {
+        true // @ yo'q = hammaga (guruhda ham ishlaydi)
+    }
+}
+
+/// Guruhda matn xabari shu botning javobimi?
+fn is_reply_to_me(msg: &serde_json::Value) -> bool {
+    if let Some(reply) = msg.get("reply_to_message") {
+        if let Some(from_id) = reply["from"]["id"].as_i64() {
+            return from_id == bot_id();
+        }
+    }
+    false
+}
+
 fn pc_name() -> String {
     std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Noma'lum".into())
 }
@@ -1429,14 +1490,25 @@ fn handle_callback(cb_id: &str, data: &str) {
         // ===== TERMINAL =====
         "tm" => {
             answer_cb(cb_id, "Buyruq yozing");
-            send_msg(
-                "\u{1f4bb} <b>Terminal rejimi</b>\n\n\
-                 Buyruqni yozing, masalan:\n\
-                 <code>ipconfig</code>\n\
-                 <code>tasklist</code>\n\
-                 <code>dir C:\\</code>\n\n\
-                 /menu \u{2014} menyuga qaytish",
-            );
+            let r = reply_chat();
+            if is_group_chat(&r) {
+                send_msg(
+                    "\u{1f4bb} <b>Terminal rejimi</b>\n\n\
+                     \u{26a0}\u{fe0f} <b>Guruhda:</b> Shu xabarga <b>javob bering</b> (Reply)\n\
+                     va buyruqni yozing.\n\n\
+                     Masalan: <code>ipconfig</code>\n\n\
+                     /cancel \u{2014} bekor qilish",
+                );
+            } else {
+                send_msg(
+                    "\u{1f4bb} <b>Terminal rejimi</b>\n\n\
+                     Buyruqni yozing, masalan:\n\
+                     <code>ipconfig</code>\n\
+                     <code>tasklist</code>\n\
+                     <code>dir C:\\</code>\n\n\
+                     /menu \u{2014} menyuga qaytish",
+                );
+            }
         }
 
         // ===== REMOTE DESKTOP (RUSTDESK) =====
@@ -1520,18 +1592,27 @@ fn handle_callback(cb_id: &str, data: &str) {
             if let Ok(mut st) = STATE.lock() {
                 st.waiting_rename = true;
             }
-            send_msg("\u{270f}\u{fe0f} <b>Qayta nomlash</b>\n\nYangi nomni yozing:");
+            let r = reply_chat();
+            if is_group_chat(&r) {
+                send_msg("\u{270f}\u{fe0f} <b>Qayta nomlash</b>\n\nShu xabarga <b>javob berib</b> yangi nomni yozing:");
+            } else {
+                send_msg("\u{270f}\u{fe0f} <b>Qayta nomlash</b>\n\nYangi nomni yozing:");
+            }
         }
 
         // ===== YANGILASH (OTA UPDATE) =====
         "upd" => {
             answer_cb(cb_id, "");
             if let Ok(mut st) = STATE.lock() { st.waiting_update = true; }
-            send_msg(
+            let r = reply_chat();
+            let hint = if is_group_chat(&r) {
+                "\n\n\u{26a0}\u{fe0f} Guruhda: shu xabarga <b>javob berib</b> exe yuboring"
+            } else { "" };
+            send_msg(&format!(
                 "\u{1f504} <b>Dasturni yangilash</b>\n\n\
                  Yangi <code>.exe</code> faylni shu chatga yuboring.\n\
-                 Bekor qilish: /menu"
-            );
+                 Bekor qilish: /cancel{hint}"
+            ));
         }
 
         // ===== UNINSTALL =====
@@ -1597,17 +1678,23 @@ fn handle_callback(cb_id: &str, data: &str) {
         "c1" => {
             answer_cb(cb_id, "Bot token yozing");
             if let Ok(mut st) = STATE.lock() { st.waiting_setting = 1; }
-            send_msg("\u{1f916} Yangi <b>Bot Token</b> ni yozing (qo'shiladi):");
+            let r = reply_chat();
+            let hint = if is_group_chat(&r) { "\n\n\u{26a0}\u{fe0f} Shu xabarga <b>javob berib</b> yozing" } else { "" };
+            send_msg(&format!("\u{1f916} Yangi <b>Bot Token</b> ni yozing (qo'shiladi):{hint}"));
         }
         "c2" => {
             answer_cb(cb_id, "Admin ID yozing");
             if let Ok(mut st) = STATE.lock() { st.waiting_setting = 2; }
-            send_msg("\u{1f464} Yangi <b>Admin ID</b> ni yozing (qo'shiladi):");
+            let r = reply_chat();
+            let hint = if is_group_chat(&r) { "\n\n\u{26a0}\u{fe0f} Shu xabarga <b>javob berib</b> yozing" } else { "" };
+            send_msg(&format!("\u{1f464} Yangi <b>Admin ID</b> ni yozing (qo'shiladi):{hint}"));
         }
         "c3" => {
             answer_cb(cb_id, "Guruh ID yozing");
             if let Ok(mut st) = STATE.lock() { st.waiting_setting = 3; }
-            send_msg("\u{1f465} Yangi <b>Guruh ID</b> ni yozing (qo'shiladi):");
+            let r = reply_chat();
+            let hint = if is_group_chat(&r) { "\n\n\u{26a0}\u{fe0f} Shu xabarga <b>javob berib</b> yozing" } else { "" };
+            send_msg(&format!("\u{1f465} Yangi <b>Guruh ID</b> ni yozing (qo'shiladi):{hint}"));
         }
         "d1" => {
             answer_cb(cb_id, "");
@@ -1665,6 +1752,10 @@ fn handle_callback(cb_id: &str, data: &str) {
 // ==================== BOT POLLING ====================
 
 fn bot_loop() {
+    // Bot o'z ID va username ni olish
+    fetch_bot_info();
+    log_event(&format!("Bot: @{} (ID: {})", bot_uname(), bot_id()));
+
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()
@@ -1703,6 +1794,12 @@ fn bot_loop() {
                     let msg_id = cb["message"]["message_id"].as_i64().unwrap_or(0);
                     let from = cb["from"]["id"].to_string();
 
+                    // === FIX #1: Callback faqat shu bot yuborgan xabardan ===
+                    let msg_from_id = cb["message"]["from"]["id"].as_i64().unwrap_or(0);
+                    if msg_from_id != bot_id() {
+                        continue; // Boshqa botning tugmasi — e'tiborsiz
+                    }
+
                     // Eski menyu tugmalarini bloklash
                     let last = LAST_MENU_MSG.lock().map(|m| *m).unwrap_or(0);
                     if last > 0 && msg_id > 0 && msg_id < last {
@@ -1735,10 +1832,15 @@ fn bot_loop() {
                     }
                     set_reply_to(&chat);
                     let text = msg["text"].as_str().unwrap_or("");
+                    let in_group = is_group_chat(&chat);
+
+                    // === FIX #2: Guruhda matn xabarlari faqat reply orqali ===
+                    // Guruhda non-command text faqat shu botga reply bo'lganda ishlaydi
+                    let text_for_me = !in_group || is_reply_to_me(msg);
 
                     // Sozlamalar kutilmoqda — ro'yxatga qo'shish
                     let ws = STATE.lock().map(|s| s.waiting_setting).unwrap_or(0);
-                    if ws > 0 && !text.is_empty() && !text.starts_with('/') {
+                    if ws > 0 && !text.is_empty() && !text.starts_with('/') && text_for_me {
                         let label = match ws {
                             1 => {
                                 if let Ok(mut cfg) = CONFIG.lock() {
@@ -1783,7 +1885,7 @@ fn bot_loop() {
                         .map(|s| s.waiting_rename)
                         .unwrap_or(false);
 
-                    if is_rename && !text.is_empty() && !text.starts_with('/') {
+                    if is_rename && !text.is_empty() && !text.starts_with('/') && text_for_me {
                         if let Ok(mut st) = STATE.lock() {
                             st.display_name = text.to_string();
                             st.waiting_rename = false;
@@ -1800,24 +1902,44 @@ fn bot_loop() {
                         continue;
                     }
 
-                    if text == "/menu"
-                        || text == "/start"
-                        || text.starts_with("/menu@")
-                        || text.starts_with("/start@")
-                    {
+                    // === FIX #2: Buyruqlarni guruhda scoping ===
+                    let is_menu = text == "/menu" || text == "/start"
+                        || text.starts_with("/menu@") || text.starts_with("/start@");
+                    let is_cancel = text == "/cancel" || text.starts_with("/cancel@");
+
+                    if is_menu && is_command_for_me(text, &chat) {
                         if let Ok(mut st) = STATE.lock() {
                             st.waiting_rename = false;
                             st.waiting_update = false;
+                            st.waiting_setting = 0;
                         }
                         send_menu();
-                    } else if !text.is_empty() && !text.starts_with('/') {
-                        log_event(&format!("Terminal: {}", text));
-                        handle_terminal(text);
+                    } else if is_cancel && is_command_for_me(text, &chat) {
+                        // === FIX #3: /cancel handler ===
+                        if let Ok(mut st) = STATE.lock() {
+                            st.waiting_rename = false;
+                            st.waiting_update = false;
+                            st.waiting_setting = 0;
+                        }
+                        #[cfg(windows)]
+                        {
+                            let _ = hidden_cmd("shutdown").arg("/a").status();
+                        }
+                        log_event("Cancel buyrug'i");
+                        send_msg("\u{2705} Barcha kutish va rejalashtirilgan amallar bekor qilindi");
+                    } else if !text.is_empty() && !text.starts_with('/') && text_for_me {
+                        // Guruhda faqat reply orqali terminal ishlaydi
+                        if in_group && !is_reply_to_me(msg) {
+                            // Guruhda reply emas — e'tiborsiz
+                        } else {
+                            log_event(&format!("Terminal: {}", text));
+                            handle_terminal(text);
+                        }
                     }
 
                     // Document (fayl) kelganda — yangilash uchun
                     let is_upd = STATE.lock().map(|s| s.waiting_update).unwrap_or(false);
-                    if is_upd {
+                    if is_upd && text_for_me {
                         if let Some(doc) = msg.get("document") {
                             let fname = doc["file_name"].as_str().unwrap_or("");
                             if !fname.ends_with(".exe") {
