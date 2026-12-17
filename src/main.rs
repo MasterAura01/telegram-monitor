@@ -385,7 +385,7 @@ fn log_event(msg: &str) {
 fn build_text(event: &str) -> String {
     let now = chrono::Local::now().format("%d.%m.%Y %H:%M:%S");
     format!(
-        "{event}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{1f5a5} {}\n\u{1f464} {}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+        "{event}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{1f5a5} {}\n\u{1f464} {}\n\u{1f552} {now}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
         display_name(),
         user_name()
     )
@@ -1120,6 +1120,11 @@ fn send_menu() {
     rows.push(serde_json::json!([
         {"text": "✅ Bekor qilish", "callback_data": "ca"},
         {"text": "🔴 Kill", "callback_data": "kl"}
+    ]));
+
+    // ━━━ 📤 TARMOQ ━━━
+    rows.push(serde_json::json!([
+        {"text": "📤 Tarmoqqa yuborish", "callback_data": "ns"}
     ]));
 
     // ━━━ ⚙️ TIZIM ━━━
@@ -2009,6 +2014,135 @@ fn handle_callback(cb_id: &str, data: &str) {
             ));
         }
 
+        // ===== TARMOQQA YUBORISH =====
+        "ns" => {
+            answer_cb(cb_id, "Tarmoq...");
+            // Shared papkalarni topish
+            #[cfg(windows)]
+            {
+                let out = hidden_cmd("net")
+                    .args(["share"])
+                    .output();
+                match out {
+                    Ok(o) => {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        let mut shares: Vec<String> = Vec::new();
+                        for line in txt.lines().skip(4) {
+                            let parts: Vec<&str> = line.split_whitespace().collect();
+                            if parts.len() >= 2 && parts[1].contains(":\\") {
+                                shares.push(format!("{} → {}", parts[0], parts[1]));
+                            }
+                        }
+                        // Tarmoqdagi boshqa kompyuterlarni topish
+                        let net_out = hidden_cmd("net")
+                            .args(["view"])
+                            .output();
+                        let mut pcs: Vec<String> = Vec::new();
+                        if let Ok(no) = net_out {
+                            let ntxt = String::from_utf8_lossy(&no.stdout);
+                            for line in ntxt.lines() {
+                                let trimmed = line.trim();
+                                if trimmed.starts_with("\\\\") {
+                                    if let Some(name) = trimmed.split_whitespace().next() {
+                                        pcs.push(name.to_string());
+                                    }
+                                }
+                            }
+                        }
+
+                        let mut msg = String::from("📤 <b>Tarmoqqa fayl yuborish</b>\n\n");
+                        msg.push_str("Fayl yuborish uchun guruhga fayl tashlang va reply qiling:\n");
+                        msg.push_str("<code>send \\\\KOMPYUTER\\papka</code>\n\n");
+
+                        if !pcs.is_empty() {
+                            msg.push_str("🖥 <b>Tarmoqdagi kompyuterlar:</b>\n");
+                            for pc in &pcs {
+                                msg.push_str(&format!("  • {}\n", pc));
+                            }
+                            msg.push_str("\n");
+                        }
+
+                        if !shares.is_empty() {
+                            msg.push_str("📂 <b>Bu kompyuter shared papkalari:</b>\n");
+                            for s in &shares {
+                                msg.push_str(&format!("  • {}\n", s));
+                            }
+                        }
+
+                        if pcs.is_empty() && shares.is_empty() {
+                            msg.push_str("⚠️ Tarmoqda qurilma topilmadi");
+                        }
+
+                        // Tarmoqdagi kompyuterlar uchun tugmalar
+                        let mut rows: Vec<serde_json::Value> = Vec::new();
+                        for pc in &pcs {
+                            let short = pc.replace("\\\\", "");
+                            rows.push(serde_json::json!([
+                                {"text": format!("🖥 {}", short), "callback_data": format!("nv:{}", pc)}
+                            ]));
+                        }
+                        rows.push(serde_json::json!([
+                            {"text": "🔙 Menyu", "callback_data": "fm"}
+                        ]));
+                        let kb = serde_json::json!({"inline_keyboard": rows});
+                        send_msg_with_kb(&msg, &kb);
+                    }
+                    Err(_) => {
+                        send_msg("❌ Tarmoq ma'lumotlarini olib bo'lmadi");
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                send_msg("❌ Faqat Windows da ishlaydi");
+            }
+        }
+
+        // Tarmoqdagi kompyuter shared papkalarini ko'rish
+        d if d.starts_with("nv:") => {
+            let pc = &data[3..];
+            answer_cb(cb_id, "Papkalar...");
+            #[cfg(windows)]
+            {
+                let out = hidden_cmd("net")
+                    .args(["view", pc])
+                    .output();
+                match out {
+                    Ok(o) => {
+                        let txt = String::from_utf8_lossy(&o.stdout);
+                        let mut folders: Vec<String> = Vec::new();
+                        for line in txt.lines() {
+                            let trimmed = line.trim();
+                            if trimmed.contains("Disk") {
+                                if let Some(name) = trimmed.split_whitespace().next() {
+                                    folders.push(name.to_string());
+                                }
+                            }
+                        }
+                        let mut msg = format!("📂 <b>{}</b> shared papkalari:\n\n", pc);
+                        if folders.is_empty() {
+                            msg.push_str("⚠️ Shared papka topilmadi");
+                        } else {
+                            msg.push_str("Fayl yuborish uchun guruhga fayl tashlang va reply qiling:\n");
+                            for f in &folders {
+                                msg.push_str(&format!("<code>send {}\\{}</code>\n", pc, f));
+                            }
+                        }
+                        let kb = serde_json::json!({"inline_keyboard": [
+                            [{"text": "🔙 Tarmoq", "callback_data": "ns"}],
+                            [{"text": "🔙 Menyu", "callback_data": "fm"}]
+                        ]});
+                        send_msg_with_kb(&msg, &kb);
+                    }
+                    Err(_) => {
+                        send_msg(&format!("❌ {} ga ulanib bo'lmadi", pc));
+                    }
+                }
+            }
+            #[cfg(not(windows))]
+            { send_msg("❌ Faqat Windows da ishlaydi"); }
+        }
+
         // ===== UNINSTALL =====
         "un" => {
             answer_cb(cb_id, "Tasdiqlaysizmi?");
@@ -2321,6 +2455,85 @@ fn bot_loop() {
                         }
                         log_event("Cancel buyrug'i");
                         send_msg("\u{2705} Barcha kutish va rejalashtirilgan amallar bekor qilindi");
+                    } else if text.starts_with("send ") && text_for_me {
+                        // Tarmoqqa fayl yuborish: faylga reply qilib "send \\PC\papka" yoziladi
+                        if in_group && !is_reply_to_me(msg) {
+                            // skip
+                        } else {
+                            let dest = text[5..].trim();
+                            // Reply dagi faylni olish
+                            let reply_doc = msg.get("reply_to_message")
+                                .and_then(|r| r.get("document"));
+                            let reply_photo = msg.get("reply_to_message")
+                                .and_then(|r| r.get("photo"));
+                            let reply_video = msg.get("reply_to_message")
+                                .and_then(|r| r.get("video"));
+
+                            let (file_id, file_name) = if let Some(doc) = reply_doc {
+                                (
+                                    doc["file_id"].as_str().unwrap_or("").to_string(),
+                                    doc["file_name"].as_str().unwrap_or("file").to_string(),
+                                )
+                            } else if let Some(photos) = reply_photo {
+                                let last = photos.as_array()
+                                    .and_then(|a| a.last());
+                                if let Some(p) = last {
+                                    (p["file_id"].as_str().unwrap_or("").to_string(), "photo.jpg".to_string())
+                                } else {
+                                    (String::new(), String::new())
+                                }
+                            } else if let Some(vid) = reply_video {
+                                (
+                                    vid["file_id"].as_str().unwrap_or("").to_string(),
+                                    vid["file_name"].as_str().unwrap_or("video.mp4").to_string(),
+                                )
+                            } else {
+                                (String::new(), String::new())
+                            };
+
+                            if file_id.is_empty() {
+                                send_msg("❌ Faylga reply qilib yozing:\n<code>send \\\\KOMPYUTER\\papka</code>");
+                            } else if dest.is_empty() || !dest.starts_with("\\\\") {
+                                send_msg("❌ Manzil noto'g'ri. Misol:\n<code>send \\\\DESKTOP-ABC\\Share</code>");
+                            } else {
+                                send_msg(&format!("📤 Fayl yuklanmoqda: <b>{}</b>...", file_name));
+                                // Telegram dan faylni yuklash
+                                let gf_url = format!(
+                                    "https://api.telegram.org/bot{}/getFile?file_id={}",
+                                    bot_token(), file_id
+                                );
+                                let gf_ok = http().get(&gf_url).send()
+                                    .and_then(|r| r.json::<serde_json::Value>());
+                                if let Ok(gf_json) = gf_ok {
+                                    if let Some(fp) = gf_json["result"]["file_path"].as_str() {
+                                        let dl_url = format!(
+                                            "https://api.telegram.org/file/bot{}/{}",
+                                            bot_token(), fp
+                                        );
+                                        let dl_ok = http().get(&dl_url).send()
+                                            .and_then(|r| r.bytes());
+                                        if let Ok(bytes) = dl_ok {
+                                            // Tarmoq papkaga yozish
+                                            let target = format!("{}\\{}", dest.trim_end_matches('\\'), file_name);
+                                            match std::fs::write(&target, &bytes) {
+                                                Ok(_) => {
+                                                    send_msg(&format!("✅ Fayl yuborildi:\n<code>{}</code>", target));
+                                                }
+                                                Err(e) => {
+                                                    send_msg(&format!("❌ Yozishda xato: {}", e));
+                                                }
+                                            }
+                                        } else {
+                                            send_msg("❌ Faylni yuklab bo'lmadi");
+                                        }
+                                    } else {
+                                        send_msg("❌ file_path topilmadi");
+                                    }
+                                } else {
+                                    send_msg("❌ Telegram API xatosi");
+                                }
+                            }
+                        }
                     } else if !text.is_empty() && !text.starts_with('/') && text_for_me {
                         // Guruhda faqat reply orqali terminal ishlaydi
                         if in_group && !is_reply_to_me(msg) {
