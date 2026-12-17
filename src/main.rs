@@ -385,7 +385,7 @@ fn log_event(msg: &str) {
 fn build_text(event: &str) -> String {
     let now = chrono::Local::now().format("%d.%m.%Y %H:%M:%S");
     format!(
-        "{event}\n\u{1f4bb} Kompyuter: {}\n\u{1f464} Foydalanuvchi: {}\n\u{1f552} Vaqt: {now}",
+        "{event}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\n\u{1f5a5} {}\n\u{1f464} {}\n\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
         display_name(),
         user_name()
     )
@@ -1208,11 +1208,9 @@ fn send_notify(event: &str) {
     let text = build_text(event);
     log_event(event);
 
-    // Tezkor boshqaruv tugmalari
+    // Faqat oddiy xabarnoma — menyu alohida "Menyu" tugmasi bilan
     let kb = serde_json::json!({"inline_keyboard": [
-        [{"text": "\u{1f4f8} Screenshot", "callback_data": "ss"},
-         {"text": "\u{1f4c2} Fayllar", "callback_data": "fl"}],
-        [{"text": "\u{2699}\u{fe0f} Menyu", "callback_data": "fm"}]
+        [{"text": "\u{1f4c3} Batafsil", "callback_data": "fm"}]
     ]});
     let kb_str = kb.to_string();
 
