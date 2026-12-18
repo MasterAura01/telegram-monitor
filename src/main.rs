@@ -589,13 +589,13 @@ fn start_self_protection() {}
 #[cfg(windows)]
 fn is_admin() -> bool {
     // WinAPI orqali admin tekshirish — PowerShell'dan 100x tez, ishonchli
-    use windows_sys::Win32::Foundation::{BOOL, HANDLE, PSID};
+    use windows_sys::Win32::Foundation::{BOOL, HANDLE};
     use windows_sys::Win32::Security::{
         CheckTokenMembership, AllocateAndInitializeSid, FreeSid,
         SECURITY_NT_AUTHORITY,
     };
     unsafe {
-        let mut admin_group: PSID = std::ptr::null_mut();
+        let mut admin_group: *mut core::ffi::c_void = std::ptr::null_mut();
         let ok = AllocateAndInitializeSid(
             &SECURITY_NT_AUTHORITY as *const _,
             2,
