@@ -283,6 +283,9 @@ struct State {
     file_path: String,
     file_entries: Vec<String>,
     file_is_dir: Vec<bool>,
+    file_dirs: Vec<String>,
+    file_files: Vec<(String, u64)>,
+    file_page: usize,
     waiting_rename: bool,
     waiting_setting: u8, // 0=yo'q, 1=bot_token, 2=chat_id, 3=group_id
     waiting_update: bool,
@@ -294,6 +297,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     file_path: String::new(),
     file_entries: Vec::new(),
     file_is_dir: Vec::new(),
+    file_dirs: Vec::new(),
+    file_files: Vec::new(),
+    file_page: 0,
     waiting_rename: false,
     waiting_setting: 0,
     waiting_update: false,
@@ -1562,7 +1568,181 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-// ==================== FAYLLAR (FAYL BRAUZERI) ====================
+// ==================== FAYLLAR (EXPLORER USLUBI) ====================
+
+fn format_size(size: u64) -> String {
+    if size >= 1_048_576 {
+        format!("{:.1} MB", size as f64 / 1_048_576.0)
+    } else if size >= 1024 {
+        format!("{:.1} KB", size as f64 / 1024.0)
+    } else {
+        format!("{} B", size)
+    }
+}
+
+fn quick_folders() -> Vec<(&'static str, std::path::PathBuf)> {
+    let profile = std::env::var("USERPROFILE").unwrap_or_else(|_| "C:\\Users\\Public".into());
+    let base = std::path::PathBuf::from(profile);
+    let mut list = vec![
+        ("🖥 Рабочий стол", base.join("Desktop")),
+        ("⬇️ Downloads", base.join("Downloads")),
+        ("📄 Документы", base.join("Documents")),
+        ("🖼 Изображения", base.join("Pictures")),
+        ("🎵 Музыка", base.join("Music")),
+        ("🎬 Видео", base.join("Videos")),
+        ("📸 Снимки экрана", base.join("Pictures").join("Screenshots")),
+        ("Unigram", base.join("Desktop").join("Unigram")),
+        ("ClassroomControl", base.join("Desktop").join("ClassroomControl")),
+        ("telegram monitor", base.join("Desktop").join("telegram monitor")),
+    ];
+    list.retain(|(_, p)| p.exists());
+    list
+}
+
+fn handle_files_root_to(cid: &str) {
+    let mut text = String::from("🖥 <b>Этот компьютер</b>\n\n<b>Disklar:</b>\n");
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+
+    for d in get_drives() {
+        let free = fs_free_space(&d);
+        let total = fs_total_space(&d);
+        let label = match d.as_str() {
+            "C:\\" => format!("мастер (C:) — {free} / {total}"),
+            "D:\\" => format!("Data (D:) — {free} / {total}"),
+            _ => format!("{d} — {free} / {total}"),
+        };
+        text.push_str(&format!("💾 <code>{}</code>\n", html_escape(&label)));
+        let short = &d[..2];
+        rows.push(serde_json::json!([
+            {"text": format!("💾 {short} ({free} bo'sh)"), "callback_data": format!("fdrv:{short}")}
+        ]));
+    }
+
+    text.push_str("\n<b>Tezkor papkalar:</b>\n");
+    let folders = quick_folders();
+    let mut frow = Vec::new();
+    for (i, (title, _)) in folders.iter().enumerate() {
+        text.push_str(&format!("📁 {}\n", html_escape(title)));
+        frow.push(serde_json::json!({
+            "text": *title,
+            "callback_data": format!("fq:{i}")
+        }));
+        if frow.len() == 2 {
+            rows.push(serde_json::json!(frow));
+            frow.clear();
+        }
+    }
+    if !frow.is_empty() {
+        rows.push(serde_json::json!(frow));
+    }
+
+    rows.push(serde_json::json!([{"text": "⬅️ Menyuga", "callback_data": "fm"}]));
+    let kb = serde_json::json!({"inline_keyboard": rows});
+    send_msg_with_kb_to(cid, &text, &kb);
+}
+
+fn handle_files_page_to(cid: &str, path: &str, page: usize) {
+    let rd = match std::fs::read_dir(path) {
+        Ok(r) => r,
+        Err(e) => {
+            send_msg_to(cid, &format!("❌ {}", html_escape(&e.to_string())));
+            return;
+        }
+    };
+
+    let mut dirs: Vec<String> = Vec::new();
+    let mut files: Vec<(String, u64)> = Vec::new();
+
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('$') {
+            continue;
+        }
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        if is_dir {
+            dirs.push(name);
+        } else {
+            let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            files.push((name, size));
+        }
+    }
+
+    dirs.sort_by_key(|n| n.to_lowercase());
+    files.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()));
+
+    const PER_PAGE: usize = 12;
+    let total_items = dirs.len() + files.len();
+    let total_pages = total_items.max(1).div_ceil(PER_PAGE);
+    let page = page.min(total_pages - 1);
+
+    if let Ok(mut st) = STATE.lock() {
+        st.file_path = path.to_string();
+        st.file_dirs = dirs.clone();
+        st.file_files = files.clone();
+        st.file_page = page;
+    }
+
+    let start = page * PER_PAGE;
+    let end = (start + PER_PAGE).min(total_items);
+
+    let mut text = format!(
+        "📁 <b>{}</b>  <i>({}/{})</i>\n\n",
+        html_escape(path),
+        page + 1,
+        total_pages
+    );
+
+    let mut kb_rows: Vec<serde_json::Value> = Vec::new();
+    let mut row: Vec<serde_json::Value> = Vec::new();
+
+    for idx in start..end {
+        if idx < dirs.len() {
+            let name = &dirs[idx];
+            text.push_str(&format!("📁 <b>{}</b>\n", html_escape(name)));
+            let short: String = name.chars().take(16).collect();
+            row.push(serde_json::json!({
+                "text": format!("📁 {short}"),
+                "callback_data": format!("fd:{idx}")
+            }));
+        } else {
+            let fidx = idx - dirs.len();
+            let (name, size) = &files[fidx];
+            text.push_str(&format!("📄 {} <i>({})</i>\n", html_escape(name), format_size(*size)));
+            let short: String = name.chars().take(14).collect();
+            row.push(serde_json::json!({
+                "text": format!("📥 {short}"),
+                "callback_data": format!("ff:{fidx}")
+            }));
+        }
+        if row.len() == 2 {
+            kb_rows.push(serde_json::json!(row));
+            row.clear();
+        }
+    }
+    if !row.is_empty() {
+        kb_rows.push(serde_json::json!(row));
+    }
+
+    let mut nav = Vec::new();
+    if page > 0 {
+        nav.push(serde_json::json!({"text": "◀️ Oldingi", "callback_data": format!("fp:{}", page - 1)}));
+    }
+    if page + 1 < total_pages {
+        nav.push(serde_json::json!({"text": "Keyingi ▶️", "callback_data": format!("fp:{}", page + 1)}));
+    }
+    if !nav.is_empty() {
+        kb_rows.push(serde_json::json!(nav));
+    }
+
+    kb_rows.push(serde_json::json!([
+        {"text": "⬆️ Yuqoriga", "callback_data": "fu"},
+        {"text": "🖥 Disklar", "callback_data": "fl"}
+    ]));
+    kb_rows.push(serde_json::json!([{"text": "⬅️ Menyuga", "callback_data": "fm"}]));
+
+    let kb = serde_json::json!({"inline_keyboard": kb_rows});
+    send_msg_with_kb_to(cid, &text, &kb);
+}
 
 fn handle_files(path: &str) { handle_files_to(&reply_chat(), path); }
 
@@ -1711,40 +1891,139 @@ fn handle_status_to(cid: &str) {
 fn handle_terminal(cmd: &str) { handle_terminal_to(&reply_chat(), cmd); }
 
 #[cfg(windows)]
-fn handle_terminal_to(cid: &str, cmd: &str) {
-    let output = hidden_cmd("cmd")
-        .args(["/C", cmd])
-        .output();
+fn encode_ps_command(script: &str) -> String {
+    const CHARS: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let utf16_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
 
-    match output {
-        Ok(o) => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            let mut result = String::new();
-            if !stdout.is_empty() {
-                result.push_str(&stdout);
-            }
-            if !stderr.is_empty() {
-                if !result.is_empty() {
-                    result.push('\n');
-                }
-                result.push_str(&stderr);
-            }
-            if result.trim().is_empty() {
-                send_msg_to(cid, "\u{2705} Buyruq bajarildi (chiqish yo'q)");
-            } else {
-                if result.len() > 4000 {
-                    let mut cut = 4000;
-                    while cut > 0 && !result.is_char_boundary(cut) { cut -= 1; }
-                    result.truncate(cut);
-                    result.push_str("\n...");
-                }
-                send_msg_to(cid, &format!("<pre>{}</pre>", html_escape(&result)));
-            }
+    let mut out = String::with_capacity(utf16_bytes.len().div_ceil(3) * 4);
+    for chunk in utf16_bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+
+        out.push(CHARS[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(CHARS[((triple >> 12) & 0x3F) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(CHARS[((triple >> 6) & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
         }
+        if chunk.len() > 2 {
+            out.push(CHARS[(triple & 0x3F) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn handle_terminal_to(cid: &str, cmd: &str) {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::time::Instant;
+
+    const TIMEOUT_SECS: u64 = 25;
+
+    let ps_script = format!(
+        "$OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); \
+         $ErrorActionPreference = 'Continue'; \
+         {cmd}"
+    );
+    let encoded = encode_ps_command(&ps_script);
+
+    let mut child = match hidden_cmd("powershell.exe")
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
         Err(e) => {
-            send_msg_to(cid, &format!("\u{274c} Xato: {e}"));
+            send_msg_to(cid, &format!("\u{274c} PowerShell ishga tushmadi: {}", html_escape(&e.to_string())));
+            return;
         }
+    };
+
+    let start = Instant::now();
+    let mut timed_out = false;
+
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs(TIMEOUT_SECS) {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => {
+                send_msg_to(cid, &format!("\u{274c} Jarayonni kutishda xato: {}", html_escape(&e.to_string())));
+                return;
+            }
+        }
+    }
+
+    let mut stdout_buf = Vec::new();
+    let mut stderr_buf = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.read_to_end(&mut stdout_buf);
+    }
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.read_to_end(&mut stderr_buf);
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_buf);
+    let stderr = String::from_utf8_lossy(&stderr_buf);
+
+    let mut result = String::new();
+    if !stdout.trim().is_empty() {
+        result.push_str(stdout.trim_end());
+    }
+    if !stderr.trim().is_empty() {
+        if !result.is_empty() {
+            result.push_str("\n[STDERR]\n");
+        }
+        result.push_str(stderr.trim_end());
+    }
+
+    if timed_out {
+        let prefix = format!("\u{23f1} Timeout ({TIMEOUT_SECS}s) — jarayon to'xtatildi.\n");
+        if result.is_empty() {
+            send_msg_to(cid, &prefix);
+        } else {
+            let truncated: String = result.chars().take(3500).collect();
+            send_msg_to(cid, &format!("{prefix}<pre>{}</pre>", html_escape(&truncated)));
+        }
+        return;
+    }
+
+    if result.trim().is_empty() {
+        send_msg_to(cid, "\u{2705} Buyruq bajarildi (chiqish yo'q)");
+        return;
+    }
+
+    if result.chars().count() > 3900 {
+        let truncated: String = result.chars().take(3900).collect();
+        send_msg_to(cid, &format!("<pre>{}\n...</pre>", html_escape(&truncated)));
+    } else {
+        send_msg_to(cid, &format!("<pre>{}</pre>", html_escape(&result)));
     }
 }
 
@@ -1921,33 +2200,52 @@ fn handle_rustdesk_to(cid: &str) {
 
 fn handle_callback(cb_id: &str, data: &str, chat: &str) {
     // Fayl yuklash (Telegramga yuborish)
+    if data.starts_with("fdrv:") {
+        let letter = &data[5..];
+        let path = format!("{letter}\\");
+        answer_cb(cb_id, "Disk ochilmoqda...");
+        let ch = chat.to_string();
+        thread::spawn(move || handle_files_page_to(&ch, &path, 0));
+        return;
+    }
+
+    if data.starts_with("fq:") {
+        if let Ok(idx) = data[3..].parse::<usize>() {
+            let folders = quick_folders();
+            if let Some((_, p)) = folders.get(idx) {
+                let path = p.to_string_lossy().to_string();
+                answer_cb(cb_id, "Ochilmoqda...");
+                let ch = chat.to_string();
+                thread::spawn(move || handle_files_page_to(&ch, &path, 0));
+            }
+        }
+        return;
+    }
+
+    if data.starts_with("fp:") {
+        if let Ok(page) = data[3..].parse::<usize>() {
+            let path = STATE.lock().map(|s| s.file_path.clone()).unwrap_or_default();
+            answer_cb(cb_id, "Sahifa...");
+            let ch = chat.to_string();
+            thread::spawn(move || handle_files_page_to(&ch, &path, page));
+        }
+        return;
+    }
+
     if data.starts_with("ff:") {
         answer_cb(cb_id, "📥 Yuklanmoqda...");
         if let Ok(idx) = data[3..].parse::<usize>() {
-            let file_path = STATE
-                .lock()
-                .ok()
-                .and_then(|s| {
-                    // Fayllar indeksi = dirs.len() + idx
-                    let dir_count = s.file_is_dir.iter().filter(|&&d| d).count();
-                    let file_idx = dir_count + idx;
-                    if file_idx < s.file_entries.len() && !s.file_is_dir.get(file_idx).copied().unwrap_or(true) {
-                        let name = &s.file_entries[file_idx];
-                        Some(
-                            std::path::Path::new(&s.file_path)
-                                .join(name)
-                                .to_string_lossy()
-                                .to_string(),
-                        )
-                    } else {
-                        None
-                    }
-                });
+            let file_path = STATE.lock().ok().and_then(|s| {
+                s.file_files.get(idx).map(|(name, _)| {
+                    std::path::Path::new(&s.file_path)
+                        .join(name)
+                        .to_string_lossy()
+                        .to_string()
+                })
+            });
             if let Some(fp) = file_path {
                 let ch = chat.to_string();
-                thread::spawn(move || {
-                    send_document_to(&ch, &fp);
-                });
+                thread::spawn(move || send_document_to(&ch, &fp));
             }
         }
         return;
@@ -1956,26 +2254,17 @@ fn handle_callback(cb_id: &str, data: &str, chat: &str) {
     if data.starts_with("fd:") {
         answer_cb(cb_id, "\u{1f4c1} Ochilmoqda...");
         if let Ok(idx) = data[3..].parse::<usize>() {
-            let path = STATE
-                .lock()
-                .ok()
-                .and_then(|s| {
-                    if idx < s.file_entries.len() && s.file_is_dir.get(idx).copied().unwrap_or(false)
-                    {
-                        let name = &s.file_entries[idx];
-                        Some(
-                            std::path::Path::new(&s.file_path)
-                                .join(name)
-                                .to_string_lossy()
-                                .to_string(),
-                        )
-                    } else {
-                        None
-                    }
-                });
+            let path = STATE.lock().ok().and_then(|s| {
+                s.file_dirs.get(idx).map(|name| {
+                    std::path::Path::new(&s.file_path)
+                        .join(name)
+                        .to_string_lossy()
+                        .to_string()
+                })
+            });
             if let Some(p) = path {
                 let ch = chat.to_string();
-                thread::spawn(move || handle_files_to(&ch, &p));
+                thread::spawn(move || handle_files_page_to(&ch, &p, 0));
             }
         }
         return;
@@ -2038,10 +2327,10 @@ fn handle_callback(cb_id: &str, data: &str, chat: &str) {
 
         // ===== FAYLLAR =====
         "fl" => {
-            answer_cb(cb_id, "Fayllar");
-            log_event("Fayllar ochildi");
+            answer_cb(cb_id, "Этот компьютер");
+            log_event("Fayllar (root) ochildi");
             let ch = chat.to_string();
-            thread::spawn(move || handle_files_to(&ch, "C:\\"));
+            thread::spawn(move || handle_files_root_to(&ch));
         }
         "fu" => {
             answer_cb(cb_id, "");
@@ -2051,10 +2340,12 @@ fn handle_callback(cb_id: &str, data: &str, chat: &str) {
                 .unwrap_or_default();
             let ch = chat.to_string();
             thread::spawn(move || {
-                if let Some(parent) = std::path::Path::new(&path).parent() {
-                    handle_files_to(&ch, &parent.to_string_lossy());
+                if path.len() <= 3 {
+                    handle_files_root_to(&ch);
+                } else if let Some(parent) = std::path::Path::new(&path).parent() {
+                    handle_files_page_to(&ch, &parent.to_string_lossy(), 0);
                 } else {
-                    handle_files_to(&ch, "C:\\");
+                    handle_files_root_to(&ch);
                 }
             });
         }
